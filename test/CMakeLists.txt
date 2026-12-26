@@ -40,3 +40,8 @@ foreach(testFile ${testFiles})
 
     add_dependencies(check "${testFilename}")
 endforeach()
+
+add_executable(testselfupdate testselfupdate.cpp)
+target_link_libraries(testselfupdate PRIVATE Qt::Test qbt_base)
+add_test(NAME testselfupdate COMMAND testselfupdate)
+add_dependencies(check testselfupdate)

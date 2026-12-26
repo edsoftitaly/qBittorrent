@@ -314,3 +314,12 @@ if (PLUGINS)
             plugins/pluginversion.h
     )
 endif()
+
+target_sources(qbt_base PRIVATE
+    selfupdate.h
+    selfupdate.cpp
+)
+set(QBT_SELF_UPDATE_REPOSITORY "edsoftitaly/qBittorrent" CACHE STRING "GitHub repository (owner/name) that provides the self-update releases")
+set_property(SOURCE selfupdate.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS "QBT_SELF_UPDATE_REPOSITORY=\"${QBT_SELF_UPDATE_REPOSITORY}\""
+)

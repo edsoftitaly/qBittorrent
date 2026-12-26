@@ -117,6 +117,9 @@
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #include "programupdater.h"
 #endif
+#ifdef Q_OS_WIN
+#include "selfupdater.h"
+#endif
 
 using namespace std::chrono_literals;
 
@@ -1941,6 +1944,9 @@ void MainWindow::checkProgramUpdate(const bool invokedByUser)
     m_ui->actionCheckForUpdates->setText(tr("Checking for Updates..."));
     m_ui->actionCheckForUpdates->setToolTip(tr("Already checking for program updates in the background"));
 
+#ifdef Q_OS_WIN
+    startSelfUpdate(invokedByUser);
+#else
     auto *updater = new ProgramUpdater(this);
     connect(updater, &ProgramUpdater::updateCheckFinished
         , this, [this, invokedByUser, updater]()
@@ -1948,10 +1954,79 @@ void MainWindow::checkProgramUpdate(const bool invokedByUser)
         handleUpdateCheckFinished(updater, invokedByUser);
     });
     updater->checkForUpdates();
+#endif
 }
 #endif
 
 #ifdef Q_OS_WIN
+void MainWindow::startSelfUpdate(const bool invokedByUser)
+{
+    auto *updater = new SelfUpdater(this);
+
+    const auto finish = [this, updater]()
+    {
+        m_ui->actionCheckForUpdates->setEnabled(true);
+        m_ui->actionCheckForUpdates->setText(tr("&Check for Updates"));
+        m_ui->actionCheckForUpdates->setToolTip(tr("Check for program updates"));
+        if (m_programUpdateTimer)
+            m_programUpdateTimer->start();
+        updater->deleteLater();
+    };
+    const auto showMessage = [this](const QMessageBox::Icon icon, const QString &text)
+    {
+        auto *msgBox = new QMessageBox {icon, u"qBittorrent"_s, text, QMessageBox::Ok, this};
+        msgBox->setAttribute(Qt::WA_DeleteOnClose);
+        msgBox->setWindowModality(Qt::NonModal);
+        msgBox->show();
+    };
+
+    connect(updater, &SelfUpdater::downloadStarted, this, [this]()
+    {
+        m_ui->actionCheckForUpdates->setText(tr("Downloading update..."));
+    });
+    connect(updater, &SelfUpdater::noUpdateAvailable, this, [invokedByUser, finish, showMessage]()
+    {
+        if (invokedByUser)
+            showMessage(QMessageBox::Information, tr("No updates available.\nYou are already using the latest version."));
+        finish();
+    });
+    connect(updater, &SelfUpdater::failed, this, [invokedByUser, finish, showMessage](const QString &reason)
+    {
+        if (invokedByUser)
+            showMessage(QMessageBox::Warning, tr("Failed to update qBittorrent.") + u"\n\n" + reason);
+        finish();
+    });
+    connect(updater, &SelfUpdater::updateReady, this, [this, updater, finish, showMessage]()
+    {
+        const QString msg = tr("qBittorrent %1 has been downloaded and is ready to be installed.").arg(updater->release().version.toString())
+            + u"<br/>" + tr("Do you want to restart qBittorrent and update now?") + u"<br/><br/>"
+            + u"<a href=\"%1\">%2</a>"_s.arg(updater->release().pageURL, tr("Open changelog..."));
+        auto *msgBox = new QMessageBox {QMessageBox::Question, tr("qBittorrent Update Available"), msg
+            , (QMessageBox::Yes | QMessageBox::No), this};
+        msgBox->setAttribute(Qt::WA_DeleteOnClose);
+        msgBox->setAttribute(Qt::WA_ShowWithoutActivating);
+        msgBox->setDefaultButton(QMessageBox::Yes);
+        msgBox->setWindowModality(Qt::NonModal);
+        connect(msgBox, &QDialog::finished, this, [updater, finish, showMessage](const int result)
+        {
+            if (result == QMessageBox::Yes)
+            {
+                if (updater->launchInstaller())
+                {
+                    // The installer is waiting for us to exit
+                    qApp->exit();
+                    return;
+                }
+                showMessage(QMessageBox::Warning, tr("Failed to update qBittorrent."));
+            }
+            finish();
+        });
+        msgBox->show();
+    });
+
+    updater->start();
+}
+
 void MainWindow::installPython()
 {
     m_ui->actionSearchWidget->setEnabled(false);

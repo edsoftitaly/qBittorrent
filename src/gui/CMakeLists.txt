@@ -333,5 +333,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         powermanagement/inhibitorwindows.cpp
         programupdater.h
         programupdater.cpp
+        selfupdater.h
+        selfupdater.cpp
     )
 endif()

@@ -1,0 +1,307 @@
+name: Auto-update release
+
+# Every day: if upstream published a new stable version, put the self-update patch (the commits of
+# this branch) on top of it, build the installer, test it and publish it as a release of this
+# repository. That is where the installed copies of qBittorrent look for updates.
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Rebuild the current version as x.y.z.<revision> (e.g. after changing the patch)'
+        required: false
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: autoupdate-release
+
+env:
+  UPSTREAM: https://github.com/qbittorrent/qBittorrent.git
+
+jobs:
+  check:
+    name: Look for a new version
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      build: ${{ steps.check.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REVISION: ${{ inputs.revision }}
+    steps:
+      # GitHub disables the schedule after 60 days without commits, this resets the countdown
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: gh api --method PUT "repos/$GH_REPO/actions/workflows/autoupdate_release.yaml/enable"
+
+      - name: Compare upstream with the published releases
+        id: check
+        run: |
+          set -euo pipefail
+          tag=$(git ls-remote --tags --refs "$UPSTREAM" 'release-*' | sed 's|.*refs/tags/||' \
+            | grep -E '^release-[0-9]+(\.[0-9]+){2,3}$' | sort -V | tail -n 1)
+          version="${tag#release-}"
+          if [[ -n "$REVISION" ]]; then
+            [[ "$REVISION" =~ ^[1-9][0-9]*$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid revision"; exit 1; }
+            version="$version.$REVISION"
+          fi
+          published=$(gh release list --limit 200 --json tagName --jq '.[].tagName')
+          if grep -qxF "v$version" <<< "$published"; then build=false; else build=true; fi
+          echo "tag=$tag version=$version build=$build" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "tag=$tag"; echo "version=$version"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build and publish
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    permissions:
+      actions: write
+      contents: write
+
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      REVISION: ${{ inputs.revision }}
+      INSTALLER: qbittorrent_${{ needs.check.outputs.version }}_x64_setup.exe
+      TRIPLET: x64-windows-static-md-release
+      VCPKG_PATH: "c:/vcpkg"
+      BOOST_PATH: "${{ github.workspace }}/../boost"
+      LIBTORRENT_PATH: "${{ github.workspace }}/../libtorrent"
+      LIBTORRENT_VERSION: "2.0.16"
+      BOOST_VERSION: "1.91.0"
+      BOOST_SHA256: "5734305f40a76c30f951c9abd409a45a2a19fb546efe4162119250bbe4d3a463"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Put the patch on top of the new version
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --quiet --tags --force "$UPSTREAM"
+          base=$(git describe --tags --match 'release-*' --abbrev=0 HEAD)
+          if [[ "$base" != "$TAG" ]]; then
+            commits=$(git rev-list --reverse --no-merges "$base..HEAD" -- . ':(exclude)installer')
+            git checkout --quiet --detach "$TAG"
+            git cherry-pick -X ignore-all-space $commits
+          fi
+          if [[ -n "$REVISION" ]]; then
+            sed -i "s/^#define QBT_VERSION_BUILD .*/#define QBT_VERSION_BUILD $REVISION/" src/base/version.h.in
+            grep -qx "#define QBT_VERSION_BUILD $REVISION" src/base/version.h.in
+          fi
+          git log --oneline -n 5
+
+      - name: Setup devcmd
+        uses: TheMrMilchmann/setup-msvc-dev@b01428496a7be6ea8716337c299ffccc9fadc0c8 # v4.1.1
+        with:
+          arch: x64
+
+      - name: Install build tools
+        run: |
+          if ((Get-Command "ninja.exe" -ErrorAction SilentlyContinue) -eq $null) { choco install ninja }
+          ninja --version
+
+      # https://learn.microsoft.com/en-us/vcpkg/users/binarycaching#gha
+      - name: Set variables for vcpkg
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', (process.env.ACTIONS_CACHE_URL || ''));
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', (process.env.ACTIONS_RUNTIME_TOKEN || ''));
+
+      - name: Install dependencies with vcpkg
+        run: |
+          New-Item -Force -ItemType File -Path "$env:VCPKG_PATH/triplets_overlay/$env:TRIPLET.cmake"
+          Add-Content -Path "$env:VCPKG_PATH/triplets_overlay/$env:TRIPLET.cmake" `
+            -Value @("set(VCPKG_TARGET_ARCHITECTURE x64)",
+              "set(VCPKG_LIBRARY_LINKAGE static)",
+              "set(VCPKG_CRT_LINKAGE dynamic)",
+              "set(VCPKG_BUILD_TYPE release)")
+          & "$env:VCPKG_PATH/vcpkg.exe" install `
+            --binarysource="clear;x-gha,readwrite" `
+            --clean-after-build `
+            --overlay-triplets="$env:VCPKG_PATH/triplets_overlay" `
+            "boost-build:$env:TRIPLET" "openssl:$env:TRIPLET" "zlib:$env:TRIPLET"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed" }
+
+      - name: Install boost
+        run: |
+          $name = "boost_$($env:BOOST_VERSION -replace '\.', '_')"
+          $archive = "$env:RUNNER_TEMP/boost.tar.gz"
+          foreach ($url in @("https://archives.boost.io/release/$env:BOOST_VERSION/source/$name.tar.gz",
+              "https://sourceforge.net/projects/boost/files/boost/$env:BOOST_VERSION/$name.tar.gz"))
+          {
+            curl.exe -L -o $archive $url
+            $isValid = (Get-FileHash -Algorithm SHA256 $archive -ErrorAction SilentlyContinue).Hash -eq $env:BOOST_SHA256
+            if ($isValid) { break }
+          }
+          if (-not $isValid) { throw "boost.tar.gz does not match its expected SHA-256" }
+          tar -xf $archive -C "$env:GITHUB_WORKSPACE/.."
+          Move-Item "$env:GITHUB_WORKSPACE/../$name" $env:BOOST_PATH
+          cd $env:BOOST_PATH
+          & "$env:VCPKG_PATH/installed/$env:TRIPLET/tools/boost-build/b2.exe" stage toolset=msvc --stagedir=.\ --with-headers
+          if ($LASTEXITCODE -ne 0) { throw "b2 failed" }
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: "6.10.3"
+          arch: win64_msvc2022_64
+          archives: qtbase qtsvg qttools qttranslations
+          modules: qtimageformats
+          cache: true
+
+      - name: Install libtorrent
+        run: |
+          git clone --branch "v$env:LIBTORRENT_VERSION" --depth 1 --recurse-submodules `
+            https://github.com/arvidn/libtorrent.git $env:LIBTORRENT_PATH
+          cd $env:LIBTORRENT_PATH
+          $env:CFLAGS+=" /guard:cf"
+          $env:CXXFLAGS+=" /guard:cf"
+          $env:LDFLAGS+=" /GUARD:CF"
+          cmake `
+            -B build `
+            -G "Ninja" `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_CXX_STANDARD=20 `
+            -DCMAKE_INSTALL_PREFIX="$env:LIBTORRENT_PATH/install" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_PATH/scripts/buildsystems/vcpkg.cmake" `
+            -DBOOST_ROOT="$env:BOOST_PATH/lib/cmake" `
+            -DBUILD_SHARED_LIBS=OFF `
+            -Ddeprecated-functions=OFF `
+            -Dstatic_runtime=OFF `
+            -DVCPKG_TARGET_TRIPLET="$env:TRIPLET"
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          cmake --install build
+
+      - name: Build qBittorrent
+        run: |
+          cmake `
+            -B build `
+            -G "Ninja" `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_PATH/scripts/buildsystems/vcpkg.cmake" `
+            -DBOOST_ROOT="$env:BOOST_PATH/lib/cmake" `
+            -DLibtorrentRasterbar_DIR="$env:LIBTORRENT_PATH/install/lib/cmake/LibtorrentRasterbar" `
+            -DMSVC_RUNTIME_DYNAMIC=ON `
+            -DQBT_SELF_UPDATE_REPOSITORY="$env:GITHUB_REPOSITORY" `
+            -DTESTING=ON `
+            -DVCPKG_TARGET_TRIPLET="$env:TRIPLET" `
+            -DVERBOSE_CONFIGURE=ON
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          cmake --build build --target check
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+
+      - name: Collect files
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = "upload/qBittorrent"
+          mkdir "$out/translations" | Out-Null
+          copy build/qbittorrent.exe $out
+          foreach ($lib in "Core", "Gui", "Network", "Sql", "Svg", "Widgets", "Xml")
+          {
+            copy "$env:QT_ROOT_DIR/bin/Qt6$lib.dll" $out
+          }
+          $plugins = @{
+            iconengines = @("qsvgicon")
+            imageformats = @("qgif", "qicns", "qico", "qjpeg", "qsvg", "qtga", "qtiff", "qwbmp", "qwebp")
+            platforms = @("qwindows")
+            sqldrivers = @("qsqlite")
+            styles = @("qmodernwindowsstyle")
+            tls = @("qschannelbackend")
+          }
+          foreach ($type in $plugins.Keys)
+          {
+            mkdir "$out/plugins/$type" | Out-Null
+            foreach ($plugin in $plugins[$type]) { copy "$env:QT_ROOT_DIR/plugins/$type/$plugin.dll" "$out/plugins/$type" }
+          }
+          python dist/windows/gather_qt_translations.py "$env:QT_ROOT_DIR/translations" "$out/translations"
+          # C++ runtime, so that no additional package has to be installed
+          copy "$env:VCToolsRedistDir/x64/Microsoft.VC*.CRT/*.dll" $out
+          if (-not (Test-Path "$out/vcruntime140.dll")) { throw "C++ runtime not found" }
+
+      - name: Install NSIS
+        uses: repolevedavaj/install-nsis@65a75ea79c3d1ddde868e98b7f9447e2e623401c # v1.3.0
+        with:
+          nsis-version: '3.12'
+
+      - name: Create installer
+        run: |
+          7z x -o"dist/windows/" "dist/windows/NSISPlugins.zip"
+          makensis /DQBT_VERSION="$env:VERSION" /DQBT_CPU_ARCH=x64 /DQBT_DIST_DIR="../../upload/qBittorrent" /WX dist/windows/qbittorrent.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+          Move-Item "dist/windows/$env:INSTALLER" .
+
+      # A release that can't start or can't replace itself would leave everybody stuck
+      - name: Test installation and unattended update
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = "$env:ProgramFiles\qBittorrent"
+          $exe = "$dir\qbittorrent.exe"
+          $setup = (Resolve-Path $env:INSTALLER).Path
+
+          $p = Start-Process $setup "/S" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+          $app = Start-Process $exe "--confirm-legal-notice" -PassThru
+          Start-Sleep 20
+          if ($app.HasExited) { throw "qBittorrent doesn't start: $($app.ExitCode)" }
+
+          $installedAt = (Get-Item "$dir\uninst.exe").LastWriteTime
+          $p = Start-Process $setup "/S /AUTOUPDATE /WAITPID=$($app.Id) /TARGETDIR=`"$dir`"" -PassThru
+          Start-Sleep 10
+          if ($p.HasExited) { throw "Updater didn't wait for qBittorrent to exit" }
+          Stop-Process -Id $app.Id
+          if (-not $p.WaitForExit(180000)) { throw "Updater is stuck" }
+          if ($p.ExitCode -ne 0) { throw "Updater failed: $($p.ExitCode)" }
+          if ((Get-Item "$dir\uninst.exe").LastWriteTime -le $installedAt) { throw "Files weren't replaced" }
+          Start-Sleep 10
+          $new = Get-Process qbittorrent -ErrorAction SilentlyContinue
+          if (-not $new) { throw "qBittorrent wasn't started again" }
+          Write-Host "Restarted with version $($new[0].MainModule.FileVersionInfo.FileVersion)"
+          $new | Stop-Process
+
+      - name: Commit installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum "$INSTALLER" | tee "$RUNNER_TEMP/$INSTALLER.sha256"
+          (( $(stat -c %s "$INSTALLER") < 100 * 1024 * 1024 )) || { echo "::error::Too big for a git repository"; exit 1; }
+          mv "$INSTALLER" "$RUNNER_TEMP/"
+          git checkout --quiet --force "$GITHUB_SHA"
+          rm -rf installer && mkdir installer
+          cp "$RUNNER_TEMP/$INSTALLER" "$RUNNER_TEMP/$INSTALLER.sha256" installer/
+          git add --all installer
+          git commit --quiet -m "Add installer of version $VERSION" -m "[skip ci]"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:$GITHUB_REF"
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "$RUNNER_TEMP/$INSTALLER" --repo "$GITHUB_REPOSITORY" \
+            --target "$(git rev-parse HEAD)" --title "qBittorrent $VERSION" --latest \
+            --notes "Based on upstream [$TAG](https://github.com/qbittorrent/qBittorrent/tree/$TAG) plus the self-update patch. Changelog: https://www.qbittorrent.org/news"

@@ -1,5 +1,6 @@
 core.eol=lf
 * text eol=lf
+*.exe binary
 *.icns binary
 *.ico binary
 *.png binary

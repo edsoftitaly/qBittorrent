@@ -209,6 +209,7 @@ private:
     void refreshTrayIconTooltip();
 
 #ifdef Q_OS_WIN
+    void startSelfUpdate(bool invokedByUser);
     void installPython();
     bool verifyPythonInstaller(const Path &installerPath) const;
 #endif
