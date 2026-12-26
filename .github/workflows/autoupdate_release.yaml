@@ -293,7 +293,8 @@ jobs:
           git checkout --quiet --force "$GITHUB_SHA"
           rm -rf installer && mkdir installer
           cp "$RUNNER_TEMP/$INSTALLER" "$RUNNER_TEMP/$INSTALLER.sha256" installer/
-          git add --all installer
+          git add --all --force installer  # `*.exe` is in .gitignore
+          git ls-files --error-unmatch "installer/$INSTALLER"
           git commit --quiet -m "Add installer of version $VERSION" -m "[skip ci]"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:$GITHUB_REF"
 
